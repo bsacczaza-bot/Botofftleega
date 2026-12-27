@@ -1,30 +1,36 @@
-cd ~/Botofftleega && cat > bot.py <<'PY'
 import os
 import json
 import time
 import sqlite3
 import urllib.request
 import urllib.parse
-import html
+import urllib.error
 
-# Читаем настройки из .env
-if os.path.exists(".env"):
-    with open(".env", encoding="utf-8") as f:
-        for line in f:
-            if "=" in line and not line.strip().startswith("#"):
-                k, v = line.strip().split("=", 1)
-                os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+# Настройки
+def load_env():
+    if os.path.exists(".env"):
+        with open(".env", "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    key, value = line.split("=", 1)
+                    os.environ.setdefault(key.strip(), value.strip())
+
+load_env()
 
 TOKEN = os.getenv("BOT_TOKEN", "")
-ADMIN_IDS = {
-    x.strip() for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()
-}
-
-if not TOKEN:
-    raise SystemExit("Ошибка: не найден BOT_TOKEN в .env")
+ADMIN_IDS = [
+    int(x.strip())
+    for x in os.getenv("ADMIN_IDS", "").split(",")
+    if x.strip().isdigit()
+]
 
 API = f"https://api.telegram.org/bot{TOKEN}/"
 
+if not TOKEN:
+    raise SystemExit("Ошибка: укажи BOT_TOKEN в файле .env")
+
+# База данных
 db = sqlite3.connect("offers.db")
 db.execute("""
 CREATE TABLE IF NOT EXISTS offers (
@@ -32,269 +38,270 @@ CREATE TABLE IF NOT EXISTS offers (
     nft TEXT,
     recipient TEXT,
     stars INTEGER,
-    note TEXT,
-    status TEXT DEFAULT 'pending'
+    comment TEXT,
+    status TEXT DEFAULT 'Отправлен'
 )
 """)
 db.commit()
 
-steps = {}
+# Состояния создания оффера
+states = {}
 
 def api(method, data=None):
-    body = urllib.parse.urlencode(data or {}).encode()
-    req = urllib.request.Request(API + method, data=body)
-    with urllib.request.urlopen(req, timeout=40) as response:
-        result = json.loads(response.read().decode())
-    if not result.get("ok"):
-        raise RuntimeError(result.get("description", "Telegram API error"))
-    return result["result"]
+    url = API + method
+    payload = urllib.parse.urlencode(data or {}).encode()
+    request = urllib.request.Request(url, data=payload)
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return json.loads(response.read().decode())
 
-def send(chat_id, text, keyboard=None):
+def send_message(chat_id, text, keyboard=None):
     data = {
         "chat_id": chat_id,
-        "text": text,
-        "parse_mode": "HTML"
+        "text": text
     }
     if keyboard:
-        data["reply_markup"] = json.dumps(keyboard)
+        data["reply_markup"] = json.dumps(keyboard, ensure_ascii=False)
     return api("sendMessage", data)
 
+def answer_callback(callback_id, text):
+    api("answerCallbackQuery", {
+        "callback_query_id": callback_id,
+        "text": text
+    })
+
 def is_admin(user_id):
-    return str(user_id) in ADMIN_IDS
+    return user_id in ADMIN_IDS
 
 def main_menu():
     return {
         "keyboard": [
             [{"text": "/new"}, {"text": "/offers"}],
-            [{"text": "/help"}, {"text": "/cancel"}]
+            [{"text": "/help"}]
         ],
         "resize_keyboard": True
     }
 
-def help_text():
-    return (
-        "<b>NFT Offer Bot</b>\n\n"
-        "/new — создать предложение\n"
-        "/offers — список предложений\n"
-        "/cancel — отменить создание\n\n"
-        "Бот отправляет предложение получателю, "
-        "если тот ранее открыл чат с ботом."
+def create_offer(chat_id, user_id, text):
+    states[user_id] = {"step": "nft"}
+    send_message(
+        chat_id,
+        "Создание нового предложения.\n\n"
+        "Шаг 1/4. Отправь ссылку или ID NFT."
     )
 
-def create_offer(chat_id, data):
-    nft, recipient, stars, note = data
-    cur = db.execute(
-        "INSERT INTO offers (nft, recipient, stars, note) "
-        "VALUES (?, ?, ?, ?)",
-        (nft, recipient, stars, note)
-    )
-    db.commit()
-    offer_id = cur.lastrowid
-
-    text = (
-        "⭐ <b>Новое предложение NFT</b>\n\n"
-        f"<b>NFT:</b> {html.escape(nft)}\n"
-        f"<b>Предложение:</b> {stars} Stars\n"
-        f"<b>Комментарий:</b> {html.escape(note or 'Нет')}\n\n"
-        "Это предложение создано независимым ботом, "
-        "не официальным сервисом Telegram."
-    )
-
-    keyboard = {
-        "inline_keyboard": [[
-            {"text": "Принять", "callback_data": f"accept:{offer_id}"},
-            {"text": "Отклонить", "callback_data": f"decline:{offer_id}"}
-        ]]
-    }
-
-    try:
-        send(recipient, text, keyboard)
-        send(chat_id, f"Предложение #{offer_id} отправлено получателю.")
-    except Exception as e:
-        send(
-            chat_id,
-            f"Предложение #{offer_id} сохранено, но отправить его "
-            "получателю не удалось.\n"
-            "Проверь Telegram ID и убедись, что получатель нажал /start."
-        )
-
-def handle_message(message):
-    chat_id = str(message["chat"]["id"])
-    user_id = str(message["from"]["id"])
+def process_message(message):
+    chat_id = message["chat"]["id"]
+    user = message["from"]
+    user_id = user["id"]
     text = message.get("text", "").strip()
 
     if text == "/start":
-        send(
+        send_message(
             chat_id,
-            "Привет! Это бот для предложений по NFT.\n\n" + help_text(),
+            "Добро пожаловать в NFT Offer Bot!\n"
+            "Бот позволяет создавать предложения владельцам NFT.",
             main_menu()
         )
         return
 
     if text == "/help":
-        send(chat_id, help_text(), main_menu())
-        return
-
-    if text == "/cancel":
-        steps.pop(user_id, None)
-        send(chat_id, "Создание предложения отменено.", main_menu())
+        send_message(
+            chat_id,
+            "Команды:\n"
+            "/new — создать предложение\n"
+            "/offers — список предложений\n"
+            "/help — помощь"
+        )
         return
 
     if text == "/new":
         if not is_admin(user_id):
-            send(chat_id, "У тебя нет доступа к созданию предложений.")
+            send_message(chat_id, "У тебя нет доступа к созданию предложений.")
             return
-        steps[user_id] = {"step": 1, "data": []}
-        send(chat_id, "Укажи название или ссылку на NFT:")
+        create_offer(chat_id, user_id, text)
         return
 
     if text == "/offers":
         if not is_admin(user_id):
-            send(chat_id, "У тебя нет доступа.")
+            send_message(chat_id, "Нет доступа.")
             return
+
         rows = db.execute(
-            "SELECT id, nft, stars, status FROM offers ORDER BY id DESC LIMIT 20"
+            "SELECT id, nft, recipient, stars, status FROM offers ORDER BY id DESC LIMIT 20"
         ).fetchall()
+
         if not rows:
-            send(chat_id, "Предложений пока нет.")
+            send_message(chat_id, "Предложений пока нет.")
             return
-        result = "<b>Последние предложения:</b>\n\n"
-        for oid, nft, stars, status in rows:
+
+        result = "Последние предложения:\n\n"
+        for row in rows:
             result += (
-                f"#{oid} — {html.escape(nft)} — "
-                f"{stars} Stars — {html.escape(status)}\n"
+                f"№{row[0]}\n"
+                f"NFT: {row[1]}\n"
+                f"Получатель: {row[2]}\n"
+                f"Stars: {row[3]}\n"
+                f"Статус: {row[4]}\n\n"
             )
-        send(chat_id, result)
+
+        send_message(chat_id, result)
         return
 
-    state = steps.get(user_id)
-    if not state:
+    if user_id not in states:
+        send_message(chat_id, "Используй /help для просмотра команд.")
         return
 
-    step = state["step"]
+    state = states[user_id]
 
-    if step == 1:
-        state["data"].append(text)
-        state["step"] = 2
-        send(chat_id, "Теперь введи числовой Telegram ID получателя:")
-    elif step == 2:
-        if not text.lstrip("-").isdigit():
-            send(chat_id, "Нужен числовой Telegram ID. Попробуй ещё раз:")
-            return
-        state["data"].append(text)
-        state["step"] = 3
-        send(chat_id, "Сколько Telegram Stars предложить? Введи целое число:")
-    elif step == 3:
-        if not text.isdigit() or int(text) < 1:
-            send(chat_id, "Введи положительное целое число Stars:")
-            return
-        state["data"].append(int(text))
-        state["step"] = 4
-        send(chat_id, "Добавь комментарий к предложению или напиши «нет»:")
-    elif step == 4:
-        note = "" if text.lower() == "нет" else text
-        state["data"].append(note)
-        data = state["data"]
-        steps.pop(user_id, None)
-        create_offer(chat_id, data)
+    if state["step"] == "nft":
+        state["nft"] = text
+        state["step"] = "recipient"
+        send_message(chat_id, "Шаг 2/4. Отправь Telegram ID получателя.")
+        return
 
-def handle_callback(query):
-    callback_id = query["id"]
-    user_id = str(query["from"]["id"])
-    chat_id = str(query["message"]["chat"]["id"])
-    message_id = query["message"]["message_id"]
-    action, offer_id = query["data"].split(":", 1)
+    if state["step"] == "recipient":
+        if not text.isdigit():
+            send_message(chat_id, "Нужен числовой Telegram ID. Попробуй ещё раз.")
+            return
+
+        state["recipient"] = text
+        state["step"] = "stars"
+        send_message(chat_id, "Шаг 3/4. Сколько Telegram Stars предложить?")
+        return
+
+    if state["step"] == "stars":
+        if not text.isdigit() or int(text) <= 0:
+            send_message(chat_id, "Введи положительное целое число.")
+            return
+
+        state["stars"] = int(text)
+        state["step"] = "comment"
+        send_message(chat_id, "Шаг 4/4. Напиши комментарий к предложению или отправь —")
+        return
+
+    if state["step"] == "comment":
+        comment = "" if text == "—" else text
+
+        cursor = db.execute(
+            "INSERT INTO offers (nft, recipient, stars, comment) VALUES (?, ?, ?, ?)",
+            (state["nft"], state["recipient"], state["stars"], comment)
+        )
+        offer_id = cursor.lastrowid
+        db.commit()
+
+        keyboard = {
+            "inline_keyboard": [
+                [
+                    {"text": "Принять", "callback_data": f"accept_{offer_id}"},
+                    {"text": "Отклонить", "callback_data": f"decline_{offer_id}"}
+                ]
+            ]
+        }
+
+        offer_text = (
+            "Новое предложение NFT\n\n"
+            f"NFT: {state['nft']}\n"
+            f"Предложение: {state['stars']} Telegram Stars\n"
+            f"Комментарий: {comment or 'Нет'}\n\n"
+            "Это предложение создано сторонним ботом, "
+            "а не официальной системой Telegram."
+        )
+
+        try:
+            send_message(int(state["recipient"]), offer_text, keyboard)
+            send_message(chat_id, f"Предложение №{offer_id} отправлено.")
+        except Exception as e:
+            send_message(
+                chat_id,
+                f"Предложение №{offer_id} сохранено, но сообщение не отправлено.\n"
+                "Получатель должен сначала открыть бота и нажать /start."
+            )
+
+        del states[user_id]
+        return
+
+def process_callback(callback):
+    callback_id = callback["id"]
+    data = callback.get("data", "")
+    user_id = callback["from"]["id"]
+    chat_id = callback["message"]["chat"]["id"]
+
+    if "_" not in data:
+        return
+
+    action, offer_id = data.split("_", 1)
+
+    if action not in ("accept", "decline") or not offer_id.isdigit():
+        return
 
     row = db.execute(
-        "SELECT recipient, status FROM offers WHERE id = ?",
-        (offer_id,)
+        "SELECT id, nft, recipient, stars, status FROM offers WHERE id = ?",
+        (int(offer_id),)
     ).fetchone()
 
     if not row:
-        api("answerCallbackQuery", {
-            "callback_query_id": callback_id,
-            "text": "Предложение не найдено."
-        })
+        answer_callback(callback_id, "Предложение не найдено.")
         return
 
-    recipient, status = row
-
-    if user_id != recipient:
-        api("answerCallbackQuery", {
-            "callback_query_id": callback_id,
-            "text": "Это предложение адресовано другому пользователю.",
-            "show_alert": "true"
-        })
+    if str(user_id) != str(row[2]):
+        answer_callback(callback_id, "Это предложение адресовано другому пользователю.")
         return
 
-    if status != "pending":
-        api("answerCallbackQuery", {
-            "callback_query_id": callback_id,
-            "text": "На это предложение уже ответили."
-        })
+    if row[4] != "Отправлен":
+        answer_callback(callback_id, "На это предложение уже ответили.")
         return
 
-    new_status = "accepted" if action == "accept" else "declined"
+    if action == "accept":
+        status = "Принято"
+        answer_callback(callback_id, "Ты принял предложение.")
+        send_message(chat_id, "Ты принял предложение. Администратор будет уведомлён.")
+    else:
+        status = "Отклонено"
+        answer_callback(callback_id, "Предложение отклонено.")
+        send_message(chat_id, "Ты отклонил предложение.")
+
     db.execute(
         "UPDATE offers SET status = ? WHERE id = ?",
-        (new_status, offer_id)
+        (status, int(offer_id))
     )
     db.commit()
 
-    answer = "Принято" if action == "accept" else "Отклонено"
-
-    api("answerCallbackQuery", {
-        "callback_query_id": callback_id,
-        "text": answer
-    })
-
-    api("editMessageReplyMarkup", {
-        "chat_id": chat_id,
-        "message_id": message_id,
-        "reply_markup": json.dumps({"inline_keyboard": []})
-    })
-
-    send(chat_id, f"Твой ответ: <b>{answer}</b>.")
-
-    for admin in ADMIN_IDS:
-        try:
-            send(
-                admin,
-                f"Получатель ответил на предложение #{offer_id}: "
-                f"<b>{answer}</b>."
-            )
-        except Exception:
-            pass
+    for admin_id in ADMIN_IDS:
+        send_message(
+            admin_id,
+            f"Ответ на предложение №{offer_id}:\n"
+            f"NFT: {row[1]}\n"
+            f"Stars: {row[3]}\n"
+            f"Статус: {status}"
+        )
 
 def main():
-    print("NFT Offer Bot запущен.")
+    print("Бот запускается...")
     offset = 0
 
     while True:
         try:
-            updates = api("getUpdates", {
+            result = api("getUpdates", {
                 "offset": offset,
-                "timeout": 30,
-                "allowed_updates": json.dumps(["message", "callback_query"])
+                "timeout": 30
             })
 
-            for update in updates:
+            for update in result.get("result", []):
                 offset = update["update_id"] + 1
-                try:
-                    if "message" in update:
-                        handle_message(update["message"])
-                    elif "callback_query" in update:
-                        handle_callback(update["callback_query"])
-                except Exception as e:
-                    print("Ошибка обработки:", str(e))
+
+                if "message" in update:
+                    process_message(update["message"])
+
+                elif "callback_query" in update:
+                    process_callback(update["callback_query"])
 
         except KeyboardInterrupt:
-            print("\nБот остановлен.")
+            print("Бот остановлен.")
             break
+
         except Exception as e:
-            print("Ошибка соединения:", str(e))
+            print("Ошибка:", e)
             time.sleep(5)
 
 if __name__ == "__main__":
     main()
-PY
